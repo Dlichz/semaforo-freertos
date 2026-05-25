@@ -107,3 +107,121 @@ El siguiente esquema representa el ciclo de vida de un paquete de datos desde qu
    empaqueta telemetría.                        10 estructuras en                          que entra un paquete.
    Continúa sin esperar.                       memoria de forma                           Despierta, toma Mutex
                                                  segura.                                    e imprime por Serial.
+
+Aquí tienes el bloque completo y limpio, listo para copiar y pegar directamente en tu archivo `.md`. He integrado tanto el problema, el patrón de diseño, el diagrama de secuencia y la tabla técnica con un formato homogéneo de documentación de software.
+
+```markdown
+# 🔒 Sincronización de Recursos: Mutex para la Protección del Puerto Serial
+
+En sistemas basados en RTOS, la concurrencia puede corromper los flujos de datos si dos tareas acceden simultáneamente a un periférico no reentrante. En este proyecto, utilizamos un **Mutex (Exclusión Mutua)** de FreeRTOS para asegurar la integridad de la salida por el puerto `Serial`.
+
+---
+
+## ⚡ El Problema: Concurrencia sin Mutex
+
+Las tareas `TaskTelemetria` y `TaskMonitor` se ejecutan de manera paralela en el **Core 0**. Si ambas invocan a `Serial.printf()` exactamente al mismo tiempo, los bytes individuales se entrelazan directamente en el buffer del hardware UART, destruyendo el formato de la telemetría y el diagnóstico:
+
+```text
+[TELEMETRIA] t=5000 --- MONITOR--- | Estado=VERDE | Heap...
+
+```
+
+*(Resultado corrupto e ilegible)*
+
+El Mutex actúa como un **token o llave única**: la tarea que posee la llave tiene el derecho exclusivo de escribir en el puerto serie; cualquier otra tarea deberá esperar en estado bloqueado a que la llave sea devuelta.
+
+---
+
+## 🏗️ El Patrón de Diseño: Tomar → Usar → Liberar
+
+Para evitar condiciones de carrera, ambas tareas implementan estrictamente la misma estructura de control alrededor de la **Zona Crítica**:
+
+### 📑 Implementación en `TaskTelemetria` (`main.cpp:152-175`)
+
+```cpp
+// Intenta tomar el Mutex esperando un máximo de 100 ms
+if (xSemaphoreTake(mutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) 
+{
+    /* -------- INICIO DE LA ZONA CRÍTICA -------- */
+    Serial.printf("[TELEMETRIA] t:%lu ms | Estado: %d\n", timestamp, estado);
+    /* --------- FIN DE LA ZONA CRÍTICA --------- */
+
+    xSemaphoreGive(mutexSerial); // Libera el recurso de forma obligatoria
+}
+
+```
+
+### 📑 Implementación en `TaskMonitor` (`main.cpp:190-198`)
+
+```cpp
+// Intenta tomar el mismo Mutex con el mismo timeout
+if (xSemaphoreTake(mutexSerial, pdMS_TO_TICKS(100)) == pdTRUE) 
+{
+    /* -------- INICIO DE LA ZONA CRÍTICA -------- */
+    Serial.println("--- MONITOR SYSTEM DIAGNOSTIC ---");
+    /* --------- FIN DE LA ZONA CRÍTICA --------- */
+
+    xSemaphoreGive(mutexSerial); // Libera el recurso de forma obligatoria
+}
+
+```
+
+---
+
+## 🔄 Diagrama de Colisión Temporal (Paso a Paso)
+
+Cuando ambas tareas compiten por el puerto serie en el mismo instante, el Kernel de FreeRTOS arbitra el acceso de la siguiente manera:
+
+```text
+TaskTelemetria           Mutex (Disponible = 1)          TaskMonitor
+      │                           │                           │
+      ├── xSemaphoreTake() ──────►│ 1 → 0                     │
+      │   (Mutex obtenido)        │                           │
+      │                           │◄───── xSemaphoreTake() ───┤
+      │                           │       (Mutex bloqueado)   │ (Estado: Blocked)
+      │                           │                           │ (Espera máx 100ms)
+      ├── Ejecuta Zona Crítica    │                           │
+      │   Serial.printf()         │                           │
+      │                           │                           │
+      ├── xSemaphoreGive() ──────►│ 0 → 1                     │
+      │   (Recurso liberado)      │                           │
+      │                           │─────── (Desbloquea) ─────►│
+      │                           │ 1 → 0                     ├── Ejecuta Zona Crítica
+      │                           │                           │   Serial.println()
+      │                           │                           │
+      │                           │◄────── xSemaphoreGive() ──┤
+      │                           │ 0 → 1                     │ (Recurso liberado)
+
+```
+
+---
+
+## ⏱️ El Mecanismo de Seguridad: Timeout de 100 ms
+
+La instrucción de bloqueo no es absoluta gracias al segundo parámetro de la función:
+
+```cpp
+xSemaphoreTake(mutexSerial, pdMS_TO_TICKS(100))
+
+```
+
+* **Prevención de Inanición (*Starvation*):** Si una tarea retiene el recurso por un problema imprevisto, la tarea competidora no se colgará indefinidamente; tras **100 ms**, la función retornará `pdFALSE`.
+* **Tratamiento:** En lugar de bloquear el core, la tarea simplemente omite esa línea de impresión en particular y continúa con su ciclo de ejecución. Este enfoque es crucial para mitigar riesgos de **Deadlock (Interbloqueo)** en sistemas embebidos de tiempo real.
+
+---
+
+## ⚖️ Análisis Comparativo: Mutex vs. Deshabilitar Interrupciones
+
+En sistemas mononúcleo antiguos era común desactivar las interrupciones globales (`noInterrupts()`) para proteger la zona crítica. En microcontroladores modernos y multi-core como el ESP32, el Mutex es la única solución correcta:
+
+| Criterio Técnico          | Deshabilitar Interrupciones ❌                                                                                          | Uso de FreeRTOS Mutex                                                                                                 |
+| ------------------------- | ---------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| **Impacto en el Sistema** | Detiene por completo el *scheduler* y los periféricos, degradando el tiempo real de todo el sistema.                   | **Bloqueo Selectivo:** Solo suspende a las tareas específicas que compiten por el recurso `mutexSerial`.              |
+| **Soporte Multinúcleo**   | **Inoperante:** Deshabilitar interrupciones en el Core 0 no impide que el Core 1 acceda al hardware simultáneamente.   | **Soporte Dual-Core:** Funciona de manera nativa cruzando operaciones entre ambos núcleos del ESP32.                  |
+| **Eficiencia de CPU**     | Rompe el determinismo y la tarea no puede ceder el control (*yield*) voluntariamente mientras está en la zona crítica. | Las tareas en espera pasan a estado *Blocked*, liberando el pipeline del procesador para procesos de menor prioridad. |
+
+> 📌 **Conclusión de Arquitectura:** El Mutex ofrece la abstracción ideal para proteger estructuras de hardware compartidas (como puertos `Serial`, buses `I2C` o `SPI`) en entornos embebidos multi-tarea y multi-core, garantizando atomicidad sin castigar el rendimiento global del dispositivo.
+
+```
+
+```

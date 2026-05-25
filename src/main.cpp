@@ -56,7 +56,7 @@ QueueHandle_t colaTelemetria;
 SemaphoreHandle_t mutexSerial;
 
 // ============================================================
-// PROTOTIPOS DE FUNCIONES
+// PROTOTIPOS DE FUNCIONES // Protocolo de tareas (necesario en PlatformIO)
 // ------------------------------------------------------------
 // En PlatformIO (que usa C++ estándar) es necesario declarar
 // los prototipos antes de usarlos. En Arduino IDE el preprocesador
@@ -102,9 +102,9 @@ void TaskSemaforo(void *pvParameters)
         .timestamp_ms = millis(),
         .sensor_simulado = (int)random(0, 100)};
 
-    xQueueSend(colaTelemetria, &paquete, pdMS_TO_TICKS(10));
-
-    vTaskDelay(pdMS_TO_TICKS(duracion_ms));
+    xQueueSend(colaTelemetria, &paquete, pdMS_TO_TICKS(10)); // Envía datos a la cola (no bloqueante), el primer paramtero es el identificador de la cola, el segundo es un puntero a los datos a enviar, el tercero es el tiempo máximo que se bloqueará si la cola está llena (en este caso, 10 ms)
+    // pdMS_TO_TICKS indica cuánto tiempo espera la tarea si la cola está llena antes de poder insertar el elemento. La macro convierte 10 milisegundos a "ticks" del sistema operativo, que es la unidad de tiempo que FreeRTOS usa internamente. Si la cola no tiene espacio y transcurren esos 10 ms sin poder enviar, la función retorna un error.
+    vTaskDelay(pdMS_TO_TICKS(duracion_ms)); // Bloquea la tarea durante la duración del estado actual del semáforo (convertida a ticks)
 
     switch (estadoActual)
     {
@@ -123,10 +123,17 @@ void TaskSemaforo(void *pvParameters)
 
 // ============================================================
 // TAREA 2: Heartbeat
+// La función TaskHeartbeat es una tarea de FreeRTOS que hace parpadear un LED interno de forma periódica.
+// Recibe un parámetro pvParameters que no se usa dentro de esta tarea, pero la firma es la habitual para las funciones de tarea de FreeRTOS.
+// La primera línea obtiene el recuento actual de ticks del kernel con xTaskGetTickCount() y lo guarda en ultimaEjecucion.
+// Esta variable se usa como referencia para el temporizador periódico, de modo que el periodo de parpadeo sea estable incluso si la tarea tarda un poco en ejecutarse.
+// Luego se calcula el periodo deseado en ticks con pdMS_TO_TICKS(500), equivalente a 500 milisegundos
+// Dentro del bucle infinito for (;;) la tarea invierte el estado de la variable estado y escribe ese valor en el pin del LED interno con digitalWrite.Después de cambiar el LED,
+// llama a vTaskDelayUntil(&ultimaEjecucion, periodo), que bloquea la tarea hasta que haya transcurrido el intervalo completo desde la última activación, manteniendo un parpadeo regular
 // ============================================================
 void TaskHeartbeat(void *pvParameters)
 {
-  TickType_t ultimaEjecucion = xTaskGetTickCount();
+  TickType_t ultimaEjecucion = xTaskGetTickCount(); // Obtiene el número de ticks transcurridos desde que se arrancó el scheduler y lo guarda como referencia para el delay periódico
   const TickType_t periodo = pdMS_TO_TICKS(500);
 
   bool estado = false;
@@ -230,12 +237,12 @@ void setup()
   }
 
   // CORE 1: Control en tiempo real
-  xTaskCreatePinnedToCore(TaskSemaforo, "Semaforo", 4096, NULL, 3, NULL, 1);
-  xTaskCreatePinnedToCore(TaskHeartbeat, "Heartbeat", 2048, NULL, 1, NULL, 1);
+  xTaskCreatePinnedToCore(TaskSemaforo, "Semaforo", 4096, NULL, 3, NULL, 1);   // Crea la tarea de control del semáforo en el Core 1 con prioridad 3 (más alta), 4096 bytes de stack, sin parámetros, y sin necesidad de guardar el handle de la tarea (NULL)
+  xTaskCreatePinnedToCore(TaskHeartbeat, "Heartbeat", 2048, NULL, 1, NULL, 1); // Crea la tarea de heartbeat en el Core 1 con prioridad 1 (más baja), 2048 bytes de stack, sin parámetros, y sin necesidad de guardar el handle de la tarea (NULL)
 
   // CORE 0: Comunicación y diagnóstico
-  xTaskCreatePinnedToCore(TaskTelemetria, "Telemetria", 4096, NULL, 2, NULL, 0);
-  xTaskCreatePinnedToCore(TaskMonitor, "Monitor", 3072, NULL, 1, NULL, 0);
+  xTaskCreatePinnedToCore(TaskTelemetria, "Telemetria", 4096, NULL, 2, NULL, 0); // Crea la tarea de telemetría en el Core 0 con prioridad 2 (media), 4096 bytes de stack, sin parámetros, y sin necesidad de guardar el handle de la tarea (NULL)
+  xTaskCreatePinnedToCore(TaskMonitor, "Monitor", 3072, NULL, 1, NULL, 0);       // Crea la tarea de monitor en el Core 0 con prioridad 1 (más baja), 3072 bytes de stack, sin parámetros, y sin necesidad de guardar el handle de la tarea (NULL)
 
   Serial.println("Tareas creadas. Iniciando scheduler...\n");
 }
